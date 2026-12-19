@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 
+from homeassistant.components import persistent_notification
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -161,24 +162,33 @@ class AlfeaForceEcsCycleButton(ButtonEntity):
             return None
         return temperature, setpoint
 
-    async def _async_check_not_hot(self) -> None:
-        """Refuse the push when the tank is already at its setpoint.
+    async def _async_skip_if_hot(self) -> bool:
+        """Skip the push, with a plain notification, when the tank is already hot.
 
         Seen on 2026-12-19 (49.1 °C for 48 °C): the controller accepts 5072 = 1
-        then goes back to 0 within a second, without any charge.
+        then goes back to 0 within a second, without any charge. This is not a
+        failure: raising would show « Échec de l'exécution » in Home Assistant.
         """
+        notification_id = f"{self._attr_unique_id}_hot"
         if self._already_hot() is None:
-            return
+            persistent_notification.async_dismiss(self.hass, notification_id)
+            return False
         # La consigne est rarement republiée : relire avant de refuser.
         await async_poll_parameters(self.hass, _DHW_PUSH_TEMPERATURE_PARAMETERS)
         await asyncio.sleep(_DHW_PUSH_REFRESH_SECONDS)
         hot = self._already_hot()
-        if hot is not None:
-            temperature, setpoint = (f"{value:.1f}".replace(".", ",") for value in hot)
-            raise HomeAssistantError(
-                f"Ballon déjà à température ({temperature} °C pour une consigne de "
-                f"{setpoint} °C), forçage inutile."
-            )
+        if hot is None:
+            persistent_notification.async_dismiss(self.hass, notification_id)
+            return False
+        temperature, setpoint = (f"{value:.1f}".replace(".", ",") for value in hot)
+        persistent_notification.async_create(
+            self.hass,
+            f"Non exécuté : le ballon est déjà à la température confort "
+            f"({temperature} °C pour une consigne de {setpoint} °C).",
+            title="Forçage cycle ECS",
+            notification_id=notification_id,
+        )
+        return True
 
     async def async_press(self) -> None:
         """Write 5072 = 1 through the BSB-LAN select and wait for the read-back.
@@ -188,7 +198,8 @@ class AlfeaForceEcsCycleButton(ButtonEntity):
         """
         entity_id = self._source_id()
         option = self._push_option(entity_id)
-        await self._async_check_not_hot()
+        if await self._async_skip_if_hot():
+            return
         if self.hass.states.get(entity_id).state == option:
             # « 1 » peut dater de la charge précédente et confirmerait à tort l'écriture.
             await async_poll_parameters(self.hass, (_DHW_PUSH_PARAMETER,))

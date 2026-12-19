@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.14 — Forçage ECS : simple information si le ballon est chaud
+
+- **Bouton *Forçage cycle ECS*** : quand le ballon est déjà à la température confort, Home
+  Assistant n'affiche plus « Échec de l'exécution… ». Une notification indique seulement que le
+  forçage n'est pas exécuté ; elle disparaît au prochain forçage réellement envoyé.
+- Manifest **2.5.14**.
+
 ## 2.5.13 — Forçage ECS : ballon déjà chaud
 
 - **Bouton *Forçage cycle ECS*** : si le ballon (8830) est déjà à la consigne confort (1610), la

@@ -47,6 +47,10 @@ def _load_button(source, calls, fail=False, confirmed=True, temps=None, refreshe
         "async_write_circuit_mode_confirmed": write, "async_poll_parameters": poll,
         "MODE_CONFIRM_TIMEOUT_SECONDS": 30.0, "asyncio": SimpleNamespace(sleep=sleep),
         "track_entities": None,
+        "persistent_notification": SimpleNamespace(
+            async_create=lambda _h, message, title, notification_id: calls.append(("notify", message)),
+            async_dismiss=lambda _h, notification_id: None,
+        ),
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), "button.py", "exec"), scope)
     return scope["AlfeaForceEcsCycleButton"]
@@ -78,12 +82,13 @@ class ForceEcsCycleTest(unittest.TestCase):
         with self.assertRaisesRegex(HAError, "pas confirmé"):
             asyncio.run(button.async_press())
 
-    def test_hot_tank_is_refused_without_writing(self):
+    def test_hot_tank_is_skipped_with_a_notification(self):
         for temperature in (48.0, 49.1):
             button, calls = _button({DEFAULT: _state()}, temps={8830: temperature, 1610: 48.0})
-            with self.assertRaisesRegex(HAError, "Ballon déjà à température .*consigne de 48,0 °C"):
-                asyncio.run(button.async_press())
-            self.assertEqual(calls, [("poll", (8830, 1610)), ("sleep", 3.0)])
+            asyncio.run(button.async_press())  # une information, pas une erreur
+            self.assertEqual(calls[:2], [("poll", (8830, 1610)), ("sleep", 3.0)])
+            self.assertEqual([c[0] for c in calls], ["poll", "sleep", "notify"])
+            self.assertRegex(calls[2][1], "Non exécuté .*déjà à la température confort .*48,0 °C")
 
     def test_cold_tank_or_unknown_temperature_is_written(self):
         for temps in ({8830: 44.6, 1610: 48.0}, {8830: 49.1}, {1610: 48.0}):
