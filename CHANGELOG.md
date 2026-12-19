@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.5.12 — Forçage d'un cycle ECS réparé
+
+- **Bouton *Forçage cycle ECS*** : la commande MQTT pouvait rester sans effet, sans aucune
+  erreur. Le bouton passe maintenant par l'entité `select` BSB-LAN du paramètre 5072 et attend
+  la relecture ; sans confirmation au bout de 10 s, la valeur est renvoyée par HTTP `/JS` (si
+  l'adresse BSB-LAN est configurée). Message clair si la PAC ne confirme pas après 30 s, ou si
+  l'entité ou l'option manque.
+- La remise à 0 au bout de 10 s est supprimée : la PAC remet 5072 à 0 en fin de charge.
+- ***ECS - Production*** : les états 8003 « Push » (92, 93, 94) comptent comme une demande de
+  charge. Le capteur affichait « Inactive » jusqu'au démarrage du compresseur.
+- Manifest **2.5.12**.
+
 ## 2.5.11 — Résistance ECS comptée dans l'ECS
 
 - **Répartition de l'énergie corrigée** : la résistance électrique du ballon ECS (~1,7 kW)

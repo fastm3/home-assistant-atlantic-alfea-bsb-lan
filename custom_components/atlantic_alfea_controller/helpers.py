@@ -238,7 +238,8 @@ MODE_HTTP_FALLBACK_SECONDS = 10.0
 # (8000/8001) ne sont republiés par le journal BSB-LAN qu'à la minute suivante : la consigne
 # affichée restait celle de l'ancien mode (ex. 8 °C de protection). On les redemande tout de suite.
 MODE_FOLLOWUP_PARAMETERS = {700: (8741, 8000), 901: (8741, 8000), 1000: (8771, 8001), 1201: (8771, 8001),
-                            1600: (8003, 8820, 8821)}  # ECS : état, pompe, appoint
+                            1600: (8003, 8820, 8821),  # ECS : état, pompe, appoint
+                            5072: (5072, 8003, 8820)}  # forçage ECS : push, état, pompe
 MODE_FOLLOWUP_DELAYS = (2.0, 6.0)  # le régulateur recalcule sa consigne en quelques secondes
 
 
@@ -433,16 +434,24 @@ def status_is_blocked_or_idle(value: str | None) -> bool:
     return any(marker in text for marker in _IDLE_STATUS_MARKERS)
 
 
+# 8003 : charge forcée (« Push »), consigne anti-légionelles / nominale / réduite
+DHW_PUSH_CODES = (92, 93, 94)
+
+
 def dhw_charge_requested(value: str | None) -> bool | None:
     """Return whether BSB 8003 represents an actual DHW charge request.
 
     A label beginning with ``Charge`` can describe a real request, but some
     controller states explicitly say that charging is blocked, waiting or
     restricted. Those must not be treated as active DHW production.
+    Forced charges (« Push ») do not start with ``Charge``: they are
+    recognised by their code.
     """
     if value is None:
         return None
-    _code, text = split_bsb_status(value)
+    code, text = split_bsb_status(value)
+    if code in DHW_PUSH_CODES:
+        return True
     normalized = (text or value).strip().lower()
     if not normalized:
         return None

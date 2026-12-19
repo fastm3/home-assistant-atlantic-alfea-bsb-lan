@@ -6,7 +6,6 @@ import asyncio
 from datetime import datetime
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.components.mqtt import async_publish
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
@@ -16,8 +15,14 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .clock import async_sync_pac_clock, clock_expected, clock_is_writable, clock_source_ids, clock_write_state
-from .const import DOMAIN
-from .helpers import async_select_option, source_entity, track_entities
+from .const import CONF_DHW_PUSH, DOMAIN
+from .helpers import (
+    MODE_CONFIRM_TIMEOUT_SECONDS,
+    async_select_option,
+    async_write_circuit_mode_confirmed,
+    source_entity,
+    track_entities,
+)
 from .polling import async_poll_parameters
 from .weekly_programs import PROGRAMS
 
@@ -26,6 +31,12 @@ _OVERRIDE = {
     1: ("override_c1", 701, 8741),
     2: ("override_c2", 1001, 8771),
 }
+
+
+_DHW_PUSH_PARAMETER = 5072
+_DHW_PUSH_REFRESH_SECONDS = 3.0
+# Nom donné par la découverte automatique BSB-LAN, si la recherche par numéro échoue
+_DHW_PUSH_DEFAULT_ENTITY = "select.bsb_lan_00_22_dhw_storage_tank_5072_dhw_push"
 
 
 async def async_setup_entry(
@@ -87,7 +98,10 @@ class AlfeaRefreshWeeklyProgramsButton(ButtonEntity):
 
 
 class AlfeaForceEcsCycleButton(ButtonEntity):
-    """Force a DHW cycle for 10 seconds, without a YAML helper entity."""
+    """Start a forced DHW charge (BSB 5072 « DHW push »).
+
+    The controller resets 5072 to 0 by itself at the end of the charge.
+    """
 
     _attr_has_entity_name = True
     _attr_name = "Forçage cycle ECS"
@@ -98,41 +112,71 @@ class AlfeaForceEcsCycleButton(ButtonEntity):
         self._entry = entry
         self._attr_unique_id = f"{entry.entry_id}_force_ecs_cycle"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)})
-        self._reset_task: asyncio.Task | None = None
+
+    def _source_id(self) -> str:
+        entity_id = source_entity(self.hass, self._entry, CONF_DHW_PUSH, _DHW_PUSH_PARAMETER)
+        if entity_id and entity_id.startswith("select."):
+            return entity_id
+        return _DHW_PUSH_DEFAULT_ENTITY
+
+    @property
+    def available(self) -> bool:
+        """Return whether the BSB-LAN select can receive the command.
+
+        ``unknown`` is accepted: the select stays in that state after a restart
+        until BSB-LAN publishes 5072, but it already takes commands.
+        """
+        state = self.hass.states.get(self._source_id())
+        return state is not None and state.state != STATE_UNAVAILABLE
+
+    def _push_option(self, entity_id: str) -> str:
+        """Return the select option that corresponds to BSB value 1."""
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state == STATE_UNAVAILABLE:
+            raise HomeAssistantError(
+                f"Forçage ECS impossible : l’entité BSB-LAN {entity_id} (paramètre 5072) "
+                "est introuvable ou indisponible."
+            )
+        options = state.attributes.get("options") or []
+        for option in options:
+            text = str(option).strip()
+            if text == "1" or text.startswith("1 -"):
+                return str(option)
+        raise HomeAssistantError(
+            f"Forçage ECS impossible : l’option BSB 1 n’est pas disponible sur "
+            f"{entity_id}. Options reçues : {options!r}."
+        )
 
     async def async_press(self) -> None:
-        if self._reset_task is not None and not self._reset_task.done():
-            self._reset_task.cancel()
-            try:
-                await self._reset_task
-            except asyncio.CancelledError:
-                pass
-        await self._publish("1")
-        self._reset_task = self.hass.async_create_task(self._reset_after_delay())
+        """Write 5072 = 1 through the BSB-LAN select and wait for the read-back.
 
-    async def _reset_after_delay(self) -> None:
+        BSB-LAN can receive an MQTT command without applying it (seen on
+        2026-12-19): without confirmation, the value is sent again over HTTP.
+        """
+        entity_id = self._source_id()
+        option = self._push_option(entity_id)
+        if self.hass.states.get(entity_id).state == option:
+            # « 1 » peut dater de la charge précédente et confirmerait à tort l'écriture.
+            await async_poll_parameters(self.hass, (_DHW_PUSH_PARAMETER,))
+            await asyncio.sleep(_DHW_PUSH_REFRESH_SECONDS)
         try:
-            await asyncio.sleep(10)
-        finally:
-            await self._publish("0")
-
-    async def _publish(self, payload: str) -> None:
-        try:
-            # 5072 « DHW push », catégorie 22 ; forme BSB-LAN ≥ 5.0 (la forme « S5072=1 » sur
-            # le sujet « BSB-LAN » est ignorée par BSB-LAN 5.1)
-            await async_publish(
-                self.hass,
-                "BSB-LAN/0/22/5072/set",
-                payload,
-                qos=1,
-                retain=False,
+            confirmed = await async_write_circuit_mode_confirmed(
+                self.hass, self._entry, entity_id, option,
+                parameter=_DHW_PUSH_PARAMETER, exact=True,
             )
         except Exception as err:
-            raise HomeAssistantError(f"Commande BSB-LAN impossible : {err}") from err
+            raise HomeAssistantError(f"Forçage ECS impossible : {err}") from err
+        if not confirmed:
+            raise HomeAssistantError(
+                "Forçage ECS : la PAC n’a pas confirmé la commande (5072 = 1) après "
+                f"{MODE_CONFIRM_TIMEOUT_SECONDS:.0f} secondes."
+            )
 
-    async def async_will_remove_from_hass(self) -> None:
-        if self._reset_task is not None and not self._reset_task.done():
-            self._reset_task.cancel()
+    async def async_added_to_hass(self) -> None:
+        """Track the BSB select so availability stays current."""
+        self.async_on_remove(
+            track_entities(self.hass, [self._source_id()], self.async_write_ha_state)
+        )
 
 
 class AlfeaSyncClockButton(ButtonEntity):
