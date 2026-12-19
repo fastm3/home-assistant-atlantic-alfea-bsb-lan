@@ -15,12 +15,13 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .clock import async_sync_pac_clock, clock_expected, clock_is_writable, clock_source_ids, clock_write_state
-from .const import CONF_DHW_PUSH, DOMAIN
+from .const import CONF_DHW_NOMINAL_SETPOINT, CONF_DHW_PUSH, CONF_DHW_TEMPERATURE, DOMAIN
 from .helpers import (
     MODE_CONFIRM_TIMEOUT_SECONDS,
     async_select_option,
     async_write_circuit_mode_confirmed,
     source_entity,
+    state_float,
     track_entities,
 )
 from .polling import async_poll_parameters
@@ -35,6 +36,7 @@ _OVERRIDE = {
 
 _DHW_PUSH_PARAMETER = 5072
 _DHW_PUSH_REFRESH_SECONDS = 3.0
+_DHW_PUSH_TEMPERATURE_PARAMETERS = (8830, 1610)  # température du ballon, consigne confort
 # Nom donné par la découverte automatique BSB-LAN, si la recherche par numéro échoue
 _DHW_PUSH_DEFAULT_ENTITY = "select.bsb_lan_00_22_dhw_storage_tank_5072_dhw_push"
 
@@ -147,6 +149,37 @@ class AlfeaForceEcsCycleButton(ButtonEntity):
             f"{entity_id}. Options reçues : {options!r}."
         )
 
+    def _already_hot(self) -> tuple[float, float] | None:
+        """Return (tank temperature, comfort setpoint) when the tank is already hot."""
+        temperature = state_float(
+            self.hass, source_entity(self.hass, self._entry, CONF_DHW_TEMPERATURE, 8830)
+        )
+        setpoint = state_float(
+            self.hass, source_entity(self.hass, self._entry, CONF_DHW_NOMINAL_SETPOINT, 1610)
+        )
+        if temperature is None or setpoint is None or temperature < setpoint:
+            return None
+        return temperature, setpoint
+
+    async def _async_check_not_hot(self) -> None:
+        """Refuse the push when the tank is already at its setpoint.
+
+        Seen on 2026-12-19 (49.1 °C for 48 °C): the controller accepts 5072 = 1
+        then goes back to 0 within a second, without any charge.
+        """
+        if self._already_hot() is None:
+            return
+        # La consigne est rarement republiée : relire avant de refuser.
+        await async_poll_parameters(self.hass, _DHW_PUSH_TEMPERATURE_PARAMETERS)
+        await asyncio.sleep(_DHW_PUSH_REFRESH_SECONDS)
+        hot = self._already_hot()
+        if hot is not None:
+            temperature, setpoint = (f"{value:.1f}".replace(".", ",") for value in hot)
+            raise HomeAssistantError(
+                f"Ballon déjà à température ({temperature} °C pour une consigne de "
+                f"{setpoint} °C), forçage inutile."
+            )
+
     async def async_press(self) -> None:
         """Write 5072 = 1 through the BSB-LAN select and wait for the read-back.
 
@@ -155,6 +188,7 @@ class AlfeaForceEcsCycleButton(ButtonEntity):
         """
         entity_id = self._source_id()
         option = self._push_option(entity_id)
+        await self._async_check_not_hot()
         if self.hass.states.get(entity_id).state == option:
             # « 1 » peut dater de la charge précédente et confirmerait à tort l'écriture.
             await async_poll_parameters(self.hass, (_DHW_PUSH_PARAMETER,))

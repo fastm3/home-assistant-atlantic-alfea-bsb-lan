@@ -15,7 +15,7 @@ class HAError(Exception):
     pass
 
 
-def _load_button(source, calls, fail=False, confirmed=True):
+def _load_button(source, calls, fail=False, confirmed=True, temps=None, refreshed=None):
     """Run the real class with stubbed Home Assistant helpers."""
     tree = ast.parse((ROOT / "button.py").read_text(encoding="utf-8"))
     body = [n for n in tree.body
@@ -31,14 +31,19 @@ def _load_button(source, calls, fail=False, confirmed=True):
     async def sleep(seconds):
         calls.append(("sleep", seconds))
 
+    temps = dict(temps or {})
+
     async def poll(_hass, parameters):
         calls.append(("poll", parameters))
+        temps.update(refreshed or {})
 
     scope = {
         "ButtonEntity": object, "HomeAssistant": object, "ConfigEntry": object,
         "DeviceInfo": lambda **k: k, "DOMAIN": "d", "CONF_DHW_PUSH": "dhw_push",
         "STATE_UNAVAILABLE": "unavailable", "HomeAssistantError": HAError,
-        "source_entity": lambda _h, _e, key, parameter: source,
+        "CONF_DHW_TEMPERATURE": "dhw_temperature", "CONF_DHW_NOMINAL_SETPOINT": "dhw_nominal_setpoint",
+        "source_entity": lambda _h, _e, key, parameter: source if parameter == 5072 else parameter,
+        "state_float": lambda _h, parameter: temps.get(parameter),
         "async_write_circuit_mode_confirmed": write, "async_poll_parameters": poll,
         "MODE_CONFIRM_TIMEOUT_SECONDS": 30.0, "asyncio": SimpleNamespace(sleep=sleep),
         "track_entities": None,
@@ -47,10 +52,10 @@ def _load_button(source, calls, fail=False, confirmed=True):
     return scope["AlfeaForceEcsCycleButton"]
 
 
-def _button(states, source=DEFAULT, fail=False, confirmed=True):
+def _button(states, source=DEFAULT, fail=False, confirmed=True, temps=None, refreshed=None):
     calls = []
     hass = SimpleNamespace(states=states)
-    return _load_button(source, calls, fail, confirmed)(hass, SimpleNamespace(entry_id="e")), calls
+    return _load_button(source, calls, fail, confirmed, temps, refreshed)(hass, SimpleNamespace(entry_id="e")), calls
 
 
 def _state(value="0 - …", options=OPTIONS):
@@ -72,6 +77,24 @@ class ForceEcsCycleTest(unittest.TestCase):
         button, _calls = _button({DEFAULT: _state()}, confirmed=False)
         with self.assertRaisesRegex(HAError, "pas confirmé"):
             asyncio.run(button.async_press())
+
+    def test_hot_tank_is_refused_without_writing(self):
+        for temperature in (48.0, 49.1):
+            button, calls = _button({DEFAULT: _state()}, temps={8830: temperature, 1610: 48.0})
+            with self.assertRaisesRegex(HAError, "Ballon déjà à température .*consigne de 48,0 °C"):
+                asyncio.run(button.async_press())
+            self.assertEqual(calls, [("poll", (8830, 1610)), ("sleep", 3.0)])
+
+    def test_cold_tank_or_unknown_temperature_is_written(self):
+        for temps in ({8830: 44.6, 1610: 48.0}, {8830: 49.1}, {1610: 48.0}):
+            button, calls = _button({DEFAULT: _state()}, temps=temps)
+            asyncio.run(button.async_press())
+            self.assertEqual([c[0] for c in calls], ["write"])
+
+    def test_raised_setpoint_is_read_before_refusing(self):
+        button, calls = _button({DEFAULT: _state()}, temps={8830: 49.1, 1610: 48.0}, refreshed={1610: 55.0})
+        asyncio.run(button.async_press())
+        self.assertEqual([c[0] for c in calls], ["poll", "sleep", "write"])
 
     def test_falls_back_to_default_select(self):
         for source in (None, "sensor.bsb_lan_00_22_dhw_storage_tank_5072_dhw_push"):

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.13 — Forçage ECS : ballon déjà chaud
+
+- **Bouton *Forçage cycle ECS*** : si le ballon (8830) est déjà à la consigne confort (1610), la
+  PAC accepte la commande puis l'annule aussitôt. Le bouton affiche maintenant « Ballon déjà à
+  température » sans envoyer la commande, au lieu d'une erreur de confirmation après 30 s. Les
+  deux valeurs sont relues avant de refuser.
+- Manifest **2.5.13**.
+
 ## 2.5.12 — Forçage d'un cycle ECS réparé
 
 - **Bouton *Forçage cycle ECS*** : la commande MQTT pouvait rester sans effet, sans aucune
